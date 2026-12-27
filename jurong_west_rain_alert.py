@@ -5,7 +5,8 @@ Jurong West Laundry Rain-Alert Telegram Bot (Cloud / GitHub Actions Edition)
 Stateless-friendly Python + Pillow watcher designed for GitHub Actions (or any
 cron runner) with Secret GitHub Gist state persistence (and local JSON fallback).
 
-Features preserved from local macOS build:
+Features:
+- Plain-English 3-tier laundry verdict (BRING IN CLOTHES NOW / HEADS UP / ALL CLEAR)
 - NEA 70 km radar PNG pixel decoding (Pillow) with dynamic boundaryBox metadata
 - 8-neighbor connected-blob speckle filter (eliminates 1-2 px clutter noise)
 - 4.5 km full-circle inner trigger + 90-degree 10 km upwind wedge outer trigger
@@ -95,7 +96,7 @@ LEVEL_NAMES = {0: "Clear", 1: "Light", 2: "Moderate", 3: "Heavy"}
 WET_FORECAST_KEYWORDS = ("rain", "shower", "thundery", "drizzle", "storm")
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "JurongWestRainWatcher/2.1"})
+SESSION.headers.update({"User-Agent": "JurongWestRainWatcher/2.2"})
 
 
 # ---------------------------------------------------------------------------
@@ -399,7 +400,6 @@ def _parse_radar_bounds(payload: Dict[str, Any]) -> Dict[str, float]:
         else:
             bounds = {"lat_min": vals[0], "lon_min": vals[1], "lat_max": vals[2], "lon_max": vals[3]}
     elif isinstance(bbox, dict):
-        # NEA v2 weather-radar-images format: {"upperLeft": {...}, "lowerRight": {...}}
         ul = bbox.get("upperLeft") or bbox.get("upper_left") or bbox.get("northWest") or bbox.get("north_west") or {}
         lr = bbox.get("lowerRight") or bbox.get("lower_right") or bbox.get("southEast") or bbox.get("south_east") or {}
         sw = bbox.get("southWest") or bbox.get("south_west") or {}
@@ -462,13 +462,6 @@ def fetch_70km_radar() -> Tuple[Image.Image, str, Dict[str, float]]:
 # Radar Pixel Classification & Connected-Blob Speckle Filter
 # ---------------------------------------------------------------------------
 def classify_rain_pixel(r: int, g: int, b: int, a: int) -> int:
-    """
-    Maps NEA 70 km radar RGBA pixel to intensity level:
-      0 = Clear / transparent / map line
-      1 = Light (cyan / teal / light green)
-      2 = Moderate (bright green / lime / yellow)
-      3 = Heavy (orange / red / magenta / pink)
-    """
     if a < 80:
         return 0
     if max(r, g, b) - min(r, g, b) < 28:
@@ -504,11 +497,6 @@ def analyze_radar(
     bounds: Dict[str, float],
     wind_dir_deg: Optional[float],
 ) -> Dict[str, Any]:
-    """
-    Scans a bounding box around HOME_LAT/HOME_LON up to OUTER_RADIUS_KM,
-    runs 8-neighbor connected-blob speckle filtering, and computes inner 4.5 km
-    circle and outer 4.5-10 km 90-degree upwind wedge metrics.
-    """
     w, h = img.size
     px = img.load()
     home_x, home_y = latlon_to_xy(HOME_LAT, HOME_LON, w, h, bounds)
@@ -651,6 +639,9 @@ def evaluate_alert(
     forecast: Dict[str, Any],
     prev_frame: Optional[Dict[str, Any]],
 ) -> Tuple[bool, str, int, Optional[float]]:
+    """
+    Returns (should_alert, plain_english_reason, max_level, closest_km).
+    """
     inner = radar["inner"]
     outer = radar["outer"]
     corroborated = bool(wet_gauges) or bool(forecast.get("wet"))
@@ -661,24 +652,21 @@ def evaluate_alert(
     if inner_triggered:
         lvl = inner["max_level"]
         closest = inner["closest_km"]
+        where = "right over your block" if (closest is not None and closest <= 0.8) else f"about {closest} km from your block"
         if lvl >= 2:
             return (
                 True,
-                f"Inner {INNER_RADIUS_KM} km zone: {LEVEL_NAMES[lvl]} cell ~{closest} km away ({inner['pixels']} px)",
+                f"{LEVEL_NAMES[lvl]} rain is {where}.",
                 lvl,
                 closest,
             )
         prev_inner_px = (prev_frame or {}).get("inner_pixels", 0)
         persisted = prev_inner_px >= INNER_MIN_PIXELS
         if corroborated or radar["largest_blob_px"] >= LARGE_LIGHT_BLOB_PX or persisted:
-            tag = (
-                "corroborated"
-                if corroborated
-                else ("large blob" if radar["largest_blob_px"] >= LARGE_LIGHT_BLOB_PX else "2-frame confirmed")
-            )
+            extra = " (confirmed by nearby sensors/forecast)" if corroborated else " (persisting across frames)"
             return (
                 True,
-                f"Inner {INNER_RADIUS_KM} km zone: Light blob ({tag}) ~{closest} km away ({inner['pixels']} px)",
+                f"Light rain is {where}{extra}.",
                 lvl,
                 closest,
             )
@@ -695,7 +683,7 @@ def evaluate_alert(
         if lvl >= 2 and closest is not None and closest <= OUTER_HEAVY_KM:
             return (
                 True,
-                f"Upwind wedge: {LEVEL_NAMES[lvl]} storm ~{closest} km upwind ({outer['pixels']} px)",
+                f"{LEVEL_NAMES[lvl]} rain is ~{closest} km upwind and heading your way (~10–15 mins).",
                 lvl,
                 closest,
             )
@@ -707,11 +695,10 @@ def evaluate_alert(
         )
         growing = prev_outer_px > 0 and outer["pixels"] >= prev_outer_px * OUTER_GROWTH_RATIO
         if moving_closer or growing:
-            trend = "moving closer" if moving_closer else "growing >=15%"
             if lvl >= 2 or corroborated or prev_outer_px >= OUTER_MIN_PIXELS:
                 return (
                     True,
-                    f"Upwind wedge ({trend}): {LEVEL_NAMES[lvl]} ~{closest} km upwind ({outer['pixels']} px)",
+                    f"{LEVEL_NAMES[lvl]} rain ~{closest} km upwind is moving closer to Jurong West.",
                     lvl,
                     closest,
                 )
@@ -721,12 +708,12 @@ def evaluate_alert(
         g = close_gauges[0]
         return (
             True,
-            f"Nearby rain gauge active: {g['name']} ({g['dist_km']} km, {g['mm']} mm)",
+            f"Rain is already falling nearby at {g['name']} ({g['dist_km']} km away, {g['mm']} mm).",
             2,
             g["dist_km"],
         )
 
-    return False, "Clear / below alert threshold", max(inner["max_level"], outer["max_level"]), (
+    return False, "No immediate rain threat at your block.", max(inner["max_level"], outer["max_level"]), (
         inner["closest_km"] if inner["closest_km"] is not None else outer["closest_km"]
     )
 
@@ -754,13 +741,13 @@ def check_smart_cooldown(
     prev_km = state.get("last_alert_closest_km")
 
     if level > prev_lvl:
-        return True, f"Escalated ({LEVEL_NAMES.get(prev_lvl)} -> {LEVEL_NAMES.get(level)})"
+        return True, f"Rain intensified ({LEVEL_NAMES.get(prev_lvl)} → {LEVEL_NAMES.get(level)})"
     if (
         prev_km is not None
         and closest_km is not None
         and (float(prev_km) - float(closest_km)) >= COOLDOWN_APPROACH_KM
     ):
-        return True, f"Moved closer ({prev_km} km -> {closest_km} km)"
+        return True, f"Rain moved closer ({prev_km} km → {closest_km} km)"
 
     remaining = max(1, int(round(COOLDOWN_MINUTES - elapsed_min)))
     return False, f"Suppressed by {COOLDOWN_MINUTES}-min cooldown ({remaining} min left)"
@@ -774,7 +761,6 @@ def render_radar_snapshot(
     bounds: Dict[str, float],
     wind_dir_deg: Optional[float],
 ) -> bytes:
-    """Crops radar around home and draws crosshair, 4.5 km ring, 10 km ring, and upwind wedge."""
     w, h = img.size
     hx, hy = latlon_to_xy(HOME_LAT, HOME_LON, w, h, bounds)
 
@@ -873,8 +859,9 @@ def poll_telegram_commands(state: Dict[str, Any], now: datetime) -> bool:
             state["last_alert_closest_km"] = None
             state["prev_frame"] = None
             tg_send_text(
-                f"Laundry Mode ON.\n"
-                f"Watching Jurong West every 5 mins (auto-pauses at {expires.strftime('%I:%M %p')} SGT)."
+                f"👕 Laundry Mode ON\n"
+                f"I'll watch Jurong West every 5 mins and alert you if rain gets close.\n"
+                f"Auto-pauses at {expires.strftime('%I:%M %p').lstrip('0')} SGT."
             )
         elif cmd == "/in":
             state["laundry_out"] = False
@@ -883,72 +870,124 @@ def poll_telegram_commands(state: Dict[str, Any], now: datetime) -> bool:
             state["last_alert_level"] = 0
             state["last_alert_closest_km"] = None
             state["prev_frame"] = None
-            tg_send_text("Laundry Mode OFF. Rain alerts paused.")
+            tg_send_text("✅ Laundry Mode OFF. Rain alerts paused.")
         elif cmd == "/check":
             want_check = True
         elif cmd == "/status":
             if state.get("laundry_out") and state.get("laundry_expires_at"):
                 exp = datetime.fromisoformat(state["laundry_expires_at"]).astimezone(SGT)
                 rem_min = max(0, int((exp - now).total_seconds() // 60))
-                status_line = f"Laundry Mode: ON (auto-pauses in {rem_min // 60}h {rem_min % 60}m at {exp.strftime('%I:%M %p')} SGT)"
+                status_line = f"👕 Laundry Mode: ON (auto-pauses in {rem_min // 60}h {rem_min % 60}m at {exp.strftime('%I:%M %p').lstrip('0')})"
             else:
-                status_line = "Laundry Mode: OFF"
-            cd_line = f"Last alert: {state['last_alert_at']}" if state.get("last_alert_at") else "Last alert: None"
-            tg_send_text(f"{status_line}\n{cd_line}\nCloud runner time: {now.strftime('%Y-%m-%d %H:%M SGT')}")
+                status_line = "💤 Laundry Mode: OFF (send /out when hanging clothes)"
+            if state.get("last_alert_at"):
+                last_t = datetime.fromisoformat(state["last_alert_at"]).astimezone(SGT).strftime("%I:%M %p").lstrip("0")
+                cd_line = f"Last alert sent: {last_t}"
+            else:
+                cd_line = "Last alert sent: None"
+            tg_send_text(f"{status_line}\n{cd_line}")
         elif cmd in ("/start", "/help"):
             tg_send_text(
-                "Jurong West Rain Watcher (Cloud)\n"
-                "/out - Start watching laundry (8h auto-pause)\n"
-                "/in - Pause alerts\n"
-                "/check - Live radar & rain-gauge check\n"
-                "/status - Show current mode & cooldown"
+                "👕 Jurong West Laundry Rain Bot\n"
+                "/out — Turn on rain alerts (8h auto-pause)\n"
+                "/in — Turn off alerts after bringing clothes in\n"
+                "/check — Instant decision & live radar map\n"
+                "/status — Check if alerts are ON or OFF"
             )
 
     return want_check
 
 
 # ---------------------------------------------------------------------------
-# Main Weather Scan & Formatting
+# User-Friendly Plain-English Message Formatter
 # ---------------------------------------------------------------------------
-def format_summary(
-    prefix: str,
+def _format_radar_time(radar_ts: str) -> str:
+    try:
+        dt = datetime.fromisoformat(radar_ts).astimezone(SGT)
+        return dt.strftime("%I:%M %p").lstrip("0")
+    except ValueError:
+        return radar_ts
+
+
+def format_friendly_message(
+    should_alert: bool,
+    decision_reason: str,
     radar_ts: str,
     wind: Dict[str, Any],
     forecast: Dict[str, Any],
     wet_gauges: List[Dict[str, Any]],
     radar: Dict[str, Any],
-    decision_reason: str,
+    laundry_out: bool,
+    escalation_note: str = "",
+    include_legend: bool = False,
 ) -> str:
-    w_dir = f"{compass_label(wind['dir_deg'])} ({int(round(wind['dir_deg']))}°)" if wind["dir_deg"] is not None else "N/A"
-    w_spd = f"{wind['speed_kt']:.1f} kt" if wind["speed_kt"] is not None else "N/A"
     inner = radar["inner"]
     outer = radar["outer"]
-
-    gauge_str = (
-        ", ".join(
-            f"{g['name']} {g['mm']}mm ({g['dist_km']}km{' upwind' if g['upwind'] else ''})"
-            for g in wet_gauges[:3]
-        )
-        if wet_gauges
-        else "0 mm nearby"
+    has_watch_signals = (
+        inner["pixels"] > 0
+        or outer["pixels"] > 0
+        or bool(wet_gauges)
+        or bool(forecast.get("wet"))
     )
 
-    lines = [
-        prefix,
-        f"Reason: {decision_reason}",
-        f"Inner 4.5 km: {LEVEL_NAMES[inner['max_level']]} ({inner['pixels']} px"
-        + (f", ~{inner['closest_km']} km" if inner["closest_km"] is not None else "")
-        + ")",
-        f"Upwind 10 km: {LEVEL_NAMES[outer['max_level']]} ({outer['pixels']} px"
-        + (f", ~{outer['closest_km']} km" if outer["closest_km"] is not None else "")
-        + ")",
-        f"Wind: {w_dir} @ {w_spd} ({wind['station']})",
-        f"2h Forecast: {forecast['forecast']} | Gauges: {gauge_str}",
-        f"Radar frame: {radar_ts}",
-    ]
+    # 1. Clear 1-glance verdict banner
+    if should_alert:
+        verdict = "🔴 BRING IN CLOTHES NOW"
+        if escalation_note:
+            verdict += f" ({escalation_note})"
+        action_line = decision_reason
+    elif has_watch_signals:
+        verdict = "🟡 HEADS UP — KEEP AN EYE OUT"
+        hints = []
+        if inner["pixels"] > 0:
+            hints.append(f"faint rain ~{inner['closest_km']} km away (confirming)")
+        elif outer["pixels"] > 0:
+            hints.append(f"{LEVEL_NAMES[outer['max_level']].lower()} rain ~{outer['closest_km']} km upwind (not moving closer yet)")
+        if forecast.get("wet"):
+            hints.append(f"2h forecast is {forecast['forecast']}")
+        elif wet_gauges:
+            hints.append(f"light rain at {wet_gauges[0]['name']} ({wet_gauges[0]['dist_km']} km)")
+        action_line = "Safe for now, but " + " and ".join(hints) + "."
+        if laundry_out:
+            action_line += " I'll alert you if it moves closer."
+    else:
+        verdict = "🟢 ALL CLEAR — SAFE FOR LAUNDRY"
+        action_line = "No rain detected within 10 km and the next 2 hours look dry."
+
+    # 2. Compact human-readable supporting facts
+    if inner["pixels"] > 0:
+        dist_txt = "right overhead" if (inner["closest_km"] is not None and inner["closest_km"] <= 0.5) else f"~{inner['closest_km']} km away"
+        radar_line = f"• Radar: {LEVEL_NAMES[inner['max_level']]} rain {dist_txt}"
+    elif outer["pixels"] > 0:
+        radar_line = f"• Radar: {LEVEL_NAMES[outer['max_level']]} rain ~{outer['closest_km']} km upwind"
+    else:
+        radar_line = "• Radar: Clear within 10 km"
+
+    if wet_gauges:
+        top_g = wet_gauges[0]
+        extra_g = f" (+{len(wet_gauges) - 1} more)" if len(wet_gauges) > 1 else ""
+        gauge_line = f"• Ground sensors: Wet at {top_g['name']} ({top_g['dist_km']} km, {top_g['mm']} mm){extra_g}"
+    else:
+        gauge_line = "• Ground sensors: All dry (0 mm nearby)"
+
+    wind_dir = compass_label(wind["dir_deg"])
+    wind_txt = f" | Wind from {wind_dir}" if wind_dir != "N/A" else ""
+    fc_line = f"• Next 2 hrs: {forecast['forecast']}{wind_txt}"
+
+    footer = f"Updated {_format_radar_time(radar_ts)} SGT"
+    if not laundry_out:
+        footer += " • Alerts OFF (send /out to monitor)"
+
+    lines = [verdict, action_line, "", radar_line, gauge_line, fc_line]
+    if include_legend:
+        lines.append("Map: + Home | Orange 4.5 km | Blue 10 km | Red = upwind")
+    lines.append(footer)
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Main Poll Cycle
+# ---------------------------------------------------------------------------
 def run_once(test_mode: bool = False) -> None:
     now = datetime.now(SGT)
     store = StateStore()
@@ -964,7 +1003,7 @@ def run_once(test_mode: bool = False) -> None:
             state["laundry_out"] = False
             state["laundry_expires_at"] = None
             state["prev_frame"] = None
-            tg_send_text("Laundry Mode auto-paused after 8 hours. Send /out if clothes are still outside.")
+            tg_send_text("⏰ Laundry Mode auto-paused after 8 hours. Send /out if clothes are still outside.")
 
     if not test_mode and not state.get("laundry_out") and not want_check:
         changed = store.save_if_changed(state)
@@ -985,32 +1024,34 @@ def run_once(test_mode: bool = False) -> None:
     )
 
     if test_mode:
-        print(f"Radar timestamp: {radar_ts}")
-        print(f"Radar bounds: {bounds}")
-        print(f"Wind: {compass_label(wind['dir_deg'])} ({wind['dir_deg']}°) @ {wind['speed_kt']} kt (station: {wind['station']})")
-        print(f"2h Forecast (Jurong West): {forecast['forecast']} (wet={forecast['wet']})")
-        print(f"Nearby/Upwind wet gauges: {wet_gauges}")
         print(
-            f"Speckle filter: raw_inner={radar['raw_inner']} px, denoised_inner={radar['denoised_inner']} px, "
-            f"rejected_clutter={radar['rejected_clutter']} px, blobs={radar['blobs']}"
+            format_friendly_message(
+                should_alert=should_alert,
+                decision_reason=reason,
+                radar_ts=radar_ts,
+                wind=wind,
+                forecast=forecast,
+                wet_gauges=wet_gauges,
+                radar=radar,
+                laundry_out=True,
+                include_legend=True,
+            )
         )
-        print(f"Inner 4.5 km: {radar['inner']}")
-        print(f"Outer 10 km upwind: {radar['outer']}")
-        print(f"Decision: {reason}")
-        print(f"Would send alert: {should_alert}")
         return
 
     snapshot_bytes: Optional[bytes] = None
     if want_check:
         snapshot_bytes = render_radar_snapshot(radar_img, bounds, wind["dir_deg"])
-        caption = format_summary(
-            "Jurong West Live Check",
-            radar_ts,
-            wind,
-            forecast,
-            wet_gauges,
-            radar,
-            reason,
+        caption = format_friendly_message(
+            should_alert=should_alert,
+            decision_reason=reason,
+            radar_ts=radar_ts,
+            wind=wind,
+            forecast=forecast,
+            wet_gauges=wet_gauges,
+            radar=radar,
+            laundry_out=bool(state.get("laundry_out")),
+            include_legend=True,
         )
         tg_send_photo(snapshot_bytes, caption)
 
@@ -1019,15 +1060,17 @@ def run_once(test_mode: bool = False) -> None:
         if can_send:
             if snapshot_bytes is None:
                 snapshot_bytes = render_radar_snapshot(radar_img, bounds, wind["dir_deg"])
-            header = "RAIN ALERT: Bring in laundry!" + (f" ({cd_note})" if cd_note else "")
-            caption = format_summary(
-                header,
-                radar_ts,
-                wind,
-                forecast,
-                wet_gauges,
-                radar,
-                reason,
+            caption = format_friendly_message(
+                should_alert=True,
+                decision_reason=reason,
+                radar_ts=radar_ts,
+                wind=wind,
+                forecast=forecast,
+                wet_gauges=wet_gauges,
+                radar=radar,
+                laundry_out=True,
+                escalation_note=cd_note,
+                include_legend=False,
             )
             tg_send_photo(snapshot_bytes, caption)
             state["last_alert_at"] = now.isoformat(timespec="seconds")
