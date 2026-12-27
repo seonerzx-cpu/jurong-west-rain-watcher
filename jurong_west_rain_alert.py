@@ -6,7 +6,7 @@ Stateless-friendly Python + Pillow watcher designed for GitHub Actions (or any
 cron runner) with Secret GitHub Gist state persistence (and local JSON fallback).
 
 Features preserved from local macOS build:
-- NEA 70 km radar PNG pixel decoding (Pillow) with dynamic bbox metadata
+- NEA 70 km radar PNG pixel decoding (Pillow) with dynamic boundaryBox metadata
 - 8-neighbor connected-blob speckle filter (eliminates 1-2 px clutter noise)
 - 4.5 km full-circle inner trigger + 90-degree 10 km upwind wedge outer trigger
 - 2-frame persistence for marginal light-only echoes & "getting closer" outer filter
@@ -74,27 +74,28 @@ LAUNDRY_AUTO_PAUSE_HOURS = 8
 COOLDOWN_MINUTES = 25
 COOLDOWN_APPROACH_KM = 1.5    # Break cooldown if rain moves >= 1.5 km closer
 
-# NEA API endpoints (data.gov.sg v2)
+# NEA API endpoints (data.gov.sg v2 + v1 forecast fallback)
 NEA_BASE = "https://api-open.data.gov.sg/v2/real-time/api"
 NEA_RADAR_70KM_URL = f"{NEA_BASE}/weather-radar-images/70km"
 NEA_WIND_DIR_URL = f"{NEA_BASE}/wind-direction"
 NEA_WIND_SPEED_URL = f"{NEA_BASE}/wind-speed"
 NEA_RAINFALL_URL = f"{NEA_BASE}/rainfall"
 NEA_FORECAST_2H_URL = f"{NEA_BASE}/two-hr-forecast"
+NEA_FORECAST_2H_V1_URL = "https://api.data.gov.sg/v1/environment/2-hour-weather-forecast"
 
-# Fallback NEA 70 km radar geographic bounds (used only if API omits bbox)
+# Fallback NEA 70 km radar geographic bounds (centered on Changi 1.34911, 103.972583)
 DEFAULT_RADAR_BOUNDS = {
-    "lat_min": 1.156,
-    "lat_max": 1.560,
-    "lon_min": 103.565,
-    "lon_max": 104.130,
+    "lat_min": 0.71968,
+    "lat_max": 1.97854,
+    "lon_min": 103.342685,
+    "lon_max": 104.602481,
 }
 
 LEVEL_NAMES = {0: "Clear", 1: "Light", 2: "Moderate", 3: "Heavy"}
 WET_FORECAST_KEYWORDS = ("rain", "shower", "thundery", "drizzle", "storm")
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "JurongWestRainWatcher/2.0"})
+SESSION.headers.update({"User-Agent": "JurongWestRainWatcher/2.1"})
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +117,7 @@ def http_get_json(
         try:
             resp = SESSION.get(url, headers=req_headers, params=params, timeout=timeout)
             if resp.status_code == 429 and attempt < retries:
-                time.sleep(2.5 * (attempt + 1))
+                time.sleep(3.0 * (attempt + 1))
                 continue
             resp.raise_for_status()
             return resp.json()
@@ -282,6 +283,7 @@ def fetch_wind() -> Dict[str, Any]:
                     result["dir_deg"] = float(val)
                     result["station"] = st["name"]
 
+        time.sleep(0.3)
         ws_json = http_get_json(NEA_WIND_SPEED_URL)
         ws_stations, ws_readings = _extract_station_readings(ws_json)
         ws_map = {
@@ -291,7 +293,6 @@ def fetch_wind() -> Dict[str, Any]:
         if best_sid and ws_map.get(best_sid) is not None:
             result["speed_kt"] = float(ws_map[best_sid])
         else:
-            # Fallback to nearest wind-speed station
             best_ws_dist = float("inf")
             for sid, val in ws_map.items():
                 if sid in ws_stations and val is not None:
@@ -337,42 +338,80 @@ def fetch_wet_gauges(wind_dir_deg: Optional[float]) -> List[Dict[str, Any]]:
     return wet
 
 
+def _extract_forecast_for_area(payload: Dict[str, Any], area_name: str) -> Optional[str]:
+    data = payload.get("data", payload)
+    items = data.get("items") or data.get("records") or []
+    forecasts: List[Dict[str, Any]] = []
+    if items and isinstance(items, list):
+        forecasts = items[0].get("forecasts") or []
+    elif isinstance(data.get("forecasts"), list):
+        forecasts = data["forecasts"]
+
+    for entry in forecasts:
+        if (entry.get("area") or "").strip().lower() == area_name.lower():
+            return entry.get("forecast")
+    return None
+
+
 def fetch_2h_forecast(area_name: str = "Jurong West") -> Dict[str, Any]:
-    """Returns 2-hour NEA forecast text and wet boolean for Jurong West."""
+    """Returns 2-hour NEA forecast text and wet boolean for Jurong West (v2 with v1 fallback)."""
     result = {"area": area_name, "forecast": "Unknown", "wet": False}
-    try:
-        fc_json = http_get_json(NEA_FORECAST_2H_URL)
-        data = fc_json.get("data", fc_json)
-        items = data.get("items") or data.get("records") or []
-        if items:
-            forecasts = items[0].get("forecasts") or []
-            for entry in forecasts:
-                if (entry.get("area") or "").strip().lower() == area_name.lower():
-                    text = entry.get("forecast", "Unknown")
-                    result["forecast"] = text
-                    result["wet"] = any(k in text.lower() for k in WET_FORECAST_KEYWORDS)
-                    break
-    except Exception as exc:
-        print(f"[WARN] 2h forecast fetch error: {exc}", file=sys.stderr)
+    for url in (NEA_FORECAST_2H_URL, NEA_FORECAST_2H_V1_URL):
+        try:
+            fc_json = http_get_json(url)
+            text = _extract_forecast_for_area(fc_json, area_name)
+            if text:
+                result["forecast"] = text
+                result["wet"] = any(k in text.lower() for k in WET_FORECAST_KEYWORDS)
+                return result
+        except Exception as exc:
+            print(f"[WARN] 2h forecast fetch error ({url}): {exc}", file=sys.stderr)
     return result
 
 
-def _parse_radar_bounds(meta: Dict[str, Any]) -> Dict[str, float]:
-    """Extracts lat/lon bounding box from NEA radar API metadata with safe fallback."""
+def _find_bbox_dict(obj: Any) -> Optional[Any]:
+    """Recursively searches NEA radar response for boundaryBox / boundingBox / bbox / bounds."""
+    if isinstance(obj, dict):
+        for key in ("boundaryBox", "boundary_box", "boundingBox", "bounding_box", "bbox", "bounds"):
+            if key in obj and obj[key]:
+                return obj[key]
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                found = _find_bbox_dict(v)
+                if found is not None:
+                    return found
+    elif isinstance(obj, list):
+        for item in obj[:2]:
+            found = _find_bbox_dict(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _parse_radar_bounds(payload: Dict[str, Any]) -> Dict[str, float]:
+    """Extracts lat/lon bounding box from NEA radar API metadata with 70 km fallback."""
     bounds = dict(DEFAULT_RADAR_BOUNDS)
-    bbox = meta.get("bbox") or meta.get("bounds") or meta.get("boundingBox") or meta.get("bounding_box")
+    bbox = _find_bbox_dict(payload)
     if isinstance(bbox, list) and len(bbox) == 4:
-        # [west_lon, south_lat, east_lon, north_lat] (GeoJSON convention)
         vals = [float(v) for v in bbox]
-        if vals[0] > 90:  # lon first
+        if vals[0] > 90:
             bounds = {"lon_min": vals[0], "lat_min": vals[1], "lon_max": vals[2], "lat_max": vals[3]}
         else:
             bounds = {"lat_min": vals[0], "lon_min": vals[1], "lat_max": vals[2], "lon_max": vals[3]}
     elif isinstance(bbox, dict):
-        # Handle nested or flat dict keys
+        # NEA v2 weather-radar-images format: {"upperLeft": {...}, "lowerRight": {...}}
+        ul = bbox.get("upperLeft") or bbox.get("upper_left") or bbox.get("northWest") or bbox.get("north_west") or {}
+        lr = bbox.get("lowerRight") or bbox.get("lower_right") or bbox.get("southEast") or bbox.get("south_east") or {}
         sw = bbox.get("southWest") or bbox.get("south_west") or {}
         ne = bbox.get("northEast") or bbox.get("north_east") or {}
-        if sw and ne:
+        if ul and lr:
+            bounds = {
+                "lat_max": float(ul.get("latitude", ul.get("lat", bounds["lat_max"]))),
+                "lon_min": float(ul.get("longitude", ul.get("lon", bounds["lon_min"]))),
+                "lat_min": float(lr.get("latitude", lr.get("lat", bounds["lat_min"]))),
+                "lon_max": float(lr.get("longitude", lr.get("lon", bounds["lon_max"]))),
+            }
+        elif sw and ne:
             bounds = {
                 "lat_min": float(sw.get("latitude", sw.get("lat", bounds["lat_min"]))),
                 "lon_min": float(sw.get("longitude", sw.get("lon", bounds["lon_min"]))),
@@ -411,8 +450,7 @@ def fetch_70km_radar() -> Tuple[Image.Image, str, Dict[str, float]]:
         or latest.get("updatedTimestamp")
         or datetime.now(SGT).isoformat(timespec="seconds")
     )
-    meta = latest.get("metadata") or data.get("metadata") or latest
-    bounds = _parse_radar_bounds(meta)
+    bounds = _parse_radar_bounds(payload)
 
     img_resp = SESSION.get(img_url, timeout=20)
     img_resp.raise_for_status()
@@ -433,17 +471,13 @@ def classify_rain_pixel(r: int, g: int, b: int, a: int) -> int:
     """
     if a < 80:
         return 0
-    # Ignore neutral grays/white/black map overlays
     if max(r, g, b) - min(r, g, b) < 28:
         return 0
 
-    # Heavy: red / orange / magenta / deep pink
     if (r >= 200 and g <= 150) or (r >= 180 and b >= 140 and g <= 100):
         return 3
-    # Moderate: yellow / yellow-green / vivid bright green
     if (r >= 180 and g >= 160 and b <= 110) or (g >= 200 and r <= 160 and b <= 90):
         return 2
-    # Light: cyan / teal / darker green rain echoes
     if (g >= 110 and b >= 110 and r <= 90) or (g >= 115 and r <= 80 and b <= 110):
         return 1
     return 0
@@ -479,7 +513,6 @@ def analyze_radar(
     px = img.load()
     home_x, home_y = latlon_to_xy(HOME_LAT, HOME_LON, w, h, bounds)
 
-    # Approximate pixel span for OUTER_RADIUS_KM + small margin for blob connectivity
     km_per_deg_lat = 111.0
     km_per_deg_lon = 111.0 * math.cos(math.radians(HOME_LAT))
     pad_km = OUTER_RADIUS_KM + 1.5
@@ -488,7 +521,6 @@ def analyze_radar(
     y_min = max(0, int(latlon_to_xy(HOME_LAT + pad_km / km_per_deg_lat, HOME_LON, w, h, bounds)[1]))
     y_max = min(h - 1, int(latlon_to_xy(HOME_LAT - pad_km / km_per_deg_lat, HOME_LON, w, h, bounds)[1]))
 
-    # Step 1: Classify raw rain pixels in the scan window
     raw_levels: Dict[Tuple[int, int], int] = {}
     for y in range(y_min, y_max + 1):
         for x in range(x_min, x_max + 1):
@@ -497,7 +529,6 @@ def analyze_radar(
             if lvl > 0:
                 raw_levels[(x, y)] = lvl
 
-    # Step 2: 8-neighbor connected-component speckle filter
     visited = set()
     denoised: Dict[Tuple[int, int], int] = {}
     blobs: List[Dict[str, Any]] = []
@@ -546,7 +577,6 @@ def analyze_radar(
 
     blobs.sort(key=lambda b: b["size"], reverse=True)
 
-    # Step 3: Aggregate inner (<= 4.5 km) and outer (4.5-10 km upwind wedge) zones
     inner_total = 0
     inner_rain = 0
     inner_raw = 0
@@ -621,14 +651,10 @@ def evaluate_alert(
     forecast: Dict[str, Any],
     prev_frame: Optional[Dict[str, Any]],
 ) -> Tuple[bool, str, int, Optional[float]]:
-    """
-    Returns (should_alert, reason, max_level, closest_km).
-    """
     inner = radar["inner"]
     outer = radar["outer"]
     corroborated = bool(wet_gauges) or bool(forecast.get("wet"))
 
-    # 1. Inner 4.5 km full-circle check
     inner_triggered = (
         inner["pixels"] >= INNER_MIN_PIXELS or inner["coverage"] >= INNER_MIN_COVERAGE
     )
@@ -642,7 +668,6 @@ def evaluate_alert(
                 lvl,
                 closest,
             )
-        # Light-only inside 4.5 km: require corroboration, large blob, or 2-frame persistence
         prev_inner_px = (prev_frame or {}).get("inner_pixels", 0)
         persisted = prev_inner_px >= INNER_MIN_PIXELS
         if corroborated or radar["largest_blob_px"] >= LARGE_LIGHT_BLOB_PX or persisted:
@@ -658,7 +683,6 @@ def evaluate_alert(
                 closest,
             )
 
-    # 2. Outer 4.5-10 km 90-degree upwind wedge check
     outer_triggered = (
         outer["pixels"] >= OUTER_MIN_PIXELS or outer["coverage"] >= OUTER_MIN_COVERAGE
     )
@@ -668,7 +692,6 @@ def evaluate_alert(
         prev_outer_px = (prev_frame or {}).get("outer_pixels", 0)
         prev_outer_km = (prev_frame or {}).get("outer_closest_km")
 
-        # Moderate/heavy within 7 km upwind alerts immediately
         if lvl >= 2 and closest is not None and closest <= OUTER_HEAVY_KM:
             return (
                 True,
@@ -677,7 +700,6 @@ def evaluate_alert(
                 closest,
             )
 
-        # Otherwise require "getting closer" or growing >= 15% vs previous frame
         moving_closer = (
             prev_outer_km is not None
             and closest is not None
@@ -694,7 +716,6 @@ def evaluate_alert(
                     closest,
                 )
 
-    # 3. Fallback: very close wet rain gauge (<= 3.5 km) even if radar frame lags
     close_gauges = [g for g in wet_gauges if g["dist_km"] <= 3.5 and g["mm"] >= 0.4]
     if close_gauges:
         g = close_gauges[0]
@@ -716,10 +737,6 @@ def check_smart_cooldown(
     level: int,
     closest_km: Optional[float],
 ) -> Tuple[bool, str]:
-    """
-    Returns (can_send, note). Suppresses repeat alerts for COOLDOWN_MINUTES
-    unless intensity escalates or closest rain moves >= COOLDOWN_APPROACH_KM closer.
-    """
     last_at_str = state.get("last_alert_at")
     if not last_at_str:
         return True, ""
@@ -761,25 +778,20 @@ def render_radar_snapshot(
     w, h = img.size
     hx, hy = latlon_to_xy(HOME_LAT, HOME_LON, w, h, bounds)
 
-    # Pixel radius per km
     px_per_km_x = (w - 1) / ((bounds["lon_max"] - bounds["lon_min"]) * 111.0 * math.cos(math.radians(HOME_LAT)))
     px_per_km_y = (h - 1) / ((bounds["lat_max"] - bounds["lat_min"]) * 111.0)
     px_per_km = (px_per_km_x + px_per_km_y) / 2.0
 
-    # Composite onto dark slate background so transparent radar PNG is crisp in Telegram
     bg = Image.new("RGBA", img.size, (18, 24, 34, 255))
     canvas = Image.alpha_composite(bg, img)
     draw = ImageDraw.Draw(canvas)
 
-    # 10 km outer ring (cool blue-gray)
     r_out = OUTER_RADIUS_KM * px_per_km
     draw.ellipse([hx - r_out, hy - r_out, hx + r_out, hy + r_out], outline=(120, 180, 255, 210), width=2)
 
-    # 4.5 km inner ring (amber)
     r_in = INNER_RADIUS_KM * px_per_km
     draw.ellipse([hx - r_in, hy - r_in, hx + r_in, hy + r_in], outline=(255, 190, 60, 235), width=2)
 
-    # 90-degree upwind wedge rays
     if wind_dir_deg is not None:
         for delta in (-UPWIND_HALF_ANGLE_DEG, UPWIND_HALF_ANGLE_DEG):
             ang = math.radians((wind_dir_deg + delta) % 360.0)
@@ -787,11 +799,9 @@ def render_radar_snapshot(
             ey = hy - math.cos(ang) * r_out
             draw.line([hx, hy, ex, ey], fill=(255, 120, 120, 215), width=2)
 
-    # Home crosshair
     draw.line([hx - 6, hy, hx + 6, hy], fill=(255, 255, 255, 255), width=2)
     draw.line([hx, hy - 6, hx, hy + 6], fill=(255, 255, 255, 255), width=2)
 
-    # Crop 16 km around home for mobile readability
     crop_r = int(16.0 * px_per_km)
     left = max(0, int(hx) - crop_r)
     top = max(0, int(hy) - crop_r)
@@ -799,7 +809,6 @@ def render_radar_snapshot(
     bottom = min(h, int(hy) + crop_r)
     cropped = canvas.crop((left, top, right, bottom)).convert("RGB")
 
-    # Upscale small crops cleanly for Telegram preview
     if cropped.width < 480:
         scale = 480 / cropped.width
         cropped = cropped.resize(
@@ -837,10 +846,6 @@ def tg_send_photo(photo_bytes: bytes, caption: str) -> None:
 
 
 def poll_telegram_commands(state: Dict[str, Any], now: datetime) -> bool:
-    """
-    Processes pending Telegram commands from TELEGRAM_CHAT_ID only.
-    Returns True if user requested an immediate /check snapshot.
-    """
     want_check = False
     offset = int(state.get("last_update_id") or 0) + 1
     res = tg_api("getUpdates", data={"offset": offset, "timeout": 0, "limit": 50})
@@ -854,7 +859,7 @@ def poll_telegram_commands(state: Dict[str, Any], now: datetime) -> bool:
         msg = upd.get("message") or upd.get("edited_message") or {}
         chat_id = str((msg.get("chat") or {}).get("id", ""))
         if chat_id != TELEGRAM_CHAT_ID:
-            continue  # Strictly ignore unauthorized chats
+            continue
 
         text = (msg.get("text") or "").strip().split()[0].lower() if msg.get("text") else ""
         cmd = text.split("@")[0]
@@ -949,12 +954,10 @@ def run_once(test_mode: bool = False) -> None:
     store = StateStore()
     state = store.load() if not test_mode else default_state()
 
-    # 1. Check Telegram commands (skipped in --test dry run)
     want_check = False
     if not test_mode:
         want_check = poll_telegram_commands(state, now)
 
-    # 2. Enforce 8-hour Laundry Mode auto-pause
     if not test_mode and state.get("laundry_out") and state.get("laundry_expires_at"):
         expires_at = datetime.fromisoformat(state["laundry_expires_at"])
         if now >= expires_at:
@@ -963,16 +966,17 @@ def run_once(test_mode: bool = False) -> None:
             state["prev_frame"] = None
             tg_send_text("Laundry Mode auto-paused after 8 hours. Send /out if clothes are still outside.")
 
-    # 3. Fast exit when Laundry Mode is OFF and no /check requested (saves API calls & runtime)
     if not test_mode and not state.get("laundry_out") and not want_check:
         changed = store.save_if_changed(state)
         print(f"[{now.strftime('%H:%M:%S SGT')}] Idle (Laundry OFF). State saved={changed}")
         return
 
-    # 4. Fetch live NEA feeds & analyze radar
     wind = fetch_wind()
+    time.sleep(0.3)
     forecast = fetch_2h_forecast("Jurong West")
+    time.sleep(0.3)
     wet_gauges = fetch_wet_gauges(wind["dir_deg"])
+    time.sleep(0.3)
     radar_img, radar_ts, bounds = fetch_70km_radar()
     radar = analyze_radar(radar_img, bounds, wind["dir_deg"])
 
@@ -982,6 +986,7 @@ def run_once(test_mode: bool = False) -> None:
 
     if test_mode:
         print(f"Radar timestamp: {radar_ts}")
+        print(f"Radar bounds: {bounds}")
         print(f"Wind: {compass_label(wind['dir_deg'])} ({wind['dir_deg']}°) @ {wind['speed_kt']} kt (station: {wind['station']})")
         print(f"2h Forecast (Jurong West): {forecast['forecast']} (wet={forecast['wet']})")
         print(f"Nearby/Upwind wet gauges: {wet_gauges}")
@@ -995,7 +1000,6 @@ def run_once(test_mode: bool = False) -> None:
         print(f"Would send alert: {should_alert}")
         return
 
-    # 5. Respond to /check immediately (ignores cooldown)
     snapshot_bytes: Optional[bytes] = None
     if want_check:
         snapshot_bytes = render_radar_snapshot(radar_img, bounds, wind["dir_deg"])
@@ -1010,7 +1014,6 @@ def run_once(test_mode: bool = False) -> None:
         )
         tg_send_photo(snapshot_bytes, caption)
 
-    # 6. Send Rain Alert if Laundry Mode is ON, triggered, and passes smart cooldown
     if state.get("laundry_out") and should_alert:
         can_send, cd_note = check_smart_cooldown(state, now, max_lvl, closest_km)
         if can_send:
@@ -1033,7 +1036,6 @@ def run_once(test_mode: bool = False) -> None:
         else:
             print(f"[{now.strftime('%H:%M:%S SGT')}] Alert skipped: {cd_note}")
 
-    # 7. Save frame history for next 5-minute 2-frame comparison
     state["prev_frame"] = {
         "timestamp": radar_ts,
         "inner_pixels": radar["inner"]["pixels"],
