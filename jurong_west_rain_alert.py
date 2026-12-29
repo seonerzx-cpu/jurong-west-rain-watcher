@@ -814,7 +814,19 @@ def tg_api(method: str, data: Optional[Dict[str, Any]] = None, files: Optional[D
     if not TELEGRAM_BOT_TOKEN:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not set")
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
-    resp = SESSION.post(url, data=data, files=files, timeout=20)
+    for attempt in range(3):
+        if files:
+            for v in files.values():
+                obj = v[1] if isinstance(v, tuple) and len(v) > 1 else v
+                if hasattr(obj, "seek"):
+                    obj.seek(0)
+        try:
+            resp = SESSION.post(url, data=data, files=files, timeout=20)
+            break
+        except requests.RequestException:
+            if attempt == 2:
+                raise
+            time.sleep(2 * (attempt + 1))
     resp.raise_for_status()
     return resp.json()
 
